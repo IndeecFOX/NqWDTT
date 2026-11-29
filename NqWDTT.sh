@@ -3,12 +3,13 @@
 # Usage: bash wdtt-chain-setup.sh keygen | entry | exit
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.2"
+SCRIPT_VERSION="1.3"
 WG_IF="wg-exit"
 WG_PORT_DEFAULT="51820"
 WG_KEY="/etc/wireguard/wg-exit.key"
 WG_CONF="/etc/wireguard/${WG_IF}.conf"
 TABLE="200"
+KEY_CREATED=0
 PREF_A="10000"
 PREF_B="10001"
 
@@ -56,13 +57,11 @@ ensure_key() {
         umask 077
         wg genkey > "$WG_KEY"
         chmod 600 "$WG_KEY"
+        KEY_CREATED=1
         log "Создан новый приватный ключ: $WG_KEY"
     else
         log "Используется уже существующий ключ: $WG_KEY"
     fi
-    local pub
-    pub="$(wg pubkey < "$WG_KEY")"
-    printf '\nПУБЛИЧНЫЙ КЛЮЧ ЭТОГО СЕРВЕРА:\n%s\n\n' "$pub"
 }
 
 backup_file() {
@@ -70,6 +69,32 @@ backup_file() {
     if [[ -e "$f" ]]; then
         cp -a "$f" "${f}.backup.$(date +%Y%m%d-%H%M%S)"
     fi
+}
+
+restore_or_remove() {
+    local f="$1" latest
+    latest="$(ls -1t "${f}.backup."* 2>/dev/null | head -n1 || true)"
+    if [[ -n "$latest" ]]; then
+        rm -rf "$f"
+        mkdir -p "$(dirname "$f")"
+        cp -a "$latest" "$f"
+        log "Восстановлен предыдущий файл: $f"
+    else
+        rm -rf "$f"
+        log "Удалён созданный скриптом файл: $f"
+    fi
+}
+
+wait_for_public_key() {
+    local prompt="$1" value
+    while true; do
+        read -r -p "$prompt: " value
+        if [[ "$value" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+            printf '%s' "$value"
+            return 0
+        fi
+        warn "Неверный формат публичного ключа WireGuard. Попробуй ещё раз."
+    done
 }
 
 write_entry_routing_script() {
@@ -142,10 +167,9 @@ setup_keygen() {
     need_root
     install_packages
     ensure_key
+    printf '\nПУБЛИЧНЫЙ КЛЮЧ ЭТОГО СЕРВЕРА:\n%s\n' "$(wg pubkey < "$WG_KEY")"
     cat <<'EOF2'
-Скопируй публичный ключ этого сервера.
-На втором VPS выполни ту же команду keygen, чтобы получить его публичный ключ.
-Приватный ключ никому не отправляй.
+Скопируй публичный ключ этого сервера. Приватный ключ никому не отправляй.
 EOF2
 }
 
@@ -155,32 +179,36 @@ setup_entry() {
     install_packages
     ensure_key
 
-    local exit_ip exit_pub port if_a if_b net_a net_b
+    local exit_ip exit_pub port if_a if_b net_a net_b entry_pub
     exit_ip="$(ask 'Публичный IPv4 выходного VPS')"
     valid_ipv4 "$exit_ip" || die "Некорректный IPv4: $exit_ip"
-    exit_pub="$(ask 'Публичный ключ выходного VPS (Enter, если ещё не получил)')"
-    if [[ -z "$exit_pub" ]]; then
-        cat <<EOF2
-
-Ключ этого ENTRY уже создан и сохранён.
-Скопируй показанный выше ПУБЛИЧНЫЙ КЛЮЧ ENTRY.
-Теперь настрой EXIT, вставив туда ключ ENTRY. Затем снова запусти этот скрипт,
-выбери ENTRY и введи публичный ключ EXIT — настройка завершится.
-EOF2
-        return 0
-    fi
-    [[ "$exit_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]] || die "Похоже, публичный ключ WireGuard введён неверно"
     port="$(ask 'UDP-порт WireGuard на выходном VPS' "$WG_PORT_DEFAULT")"
     [[ "$port" =~ ^[0-9]+$ ]] && ((port > 0 && port < 65536)) || die "Некорректный порт"
 
     if_a="$(ask 'Имя первого интерфейса qWDTT' 'wdtt0')"
     net_a="$(ask 'Подсеть первого интерфейса' '10.66.0.0/16')"
     if_b="$(ask 'Имя RAW-интерфейса qWDTT' 'wdttraw0')"
-    net_b="$(ask 'Подсеть RAW-интерфейса' '10.70.0.0/16')"
+    net_b="$(ask 'Подсеть RAW-интерфейса qWDTT' '10.70.0.0/16')"
     [[ "$if_a" =~ ^[a-zA-Z0-9_.-]+$ && "$if_b" =~ ^[a-zA-Z0-9_.-]+$ ]] || die "Некорректное имя интерфейса"
 
-    local entry_pub
     entry_pub="$(wg pubkey < "$WG_KEY")"
+    printf '\nПУБЛИЧНЫЙ КЛЮЧ ENTRY (его нужно вставить на EXIT):\n%s\n' "$entry_pub"
+    install -d -m 700 /var/lib/wdtt-chain-setup
+    printf 'ROLE=entry\nIF_A=%q\nIF_B=%q\nNET_A=%q\nNET_B=%q\nPORT=%q\nKEY_CREATED=%q\n' \
+        "$if_a" "$if_b" "$net_a" "$net_b" "$port" "$KEY_CREATED" > /var/lib/wdtt-chain-setup/state
+    chmod 600 /var/lib/wdtt-chain-setup/state
+    cat <<'EOF2'
+
+Теперь настрой EXIT в другом SSH-окне/сеансе:
+  1. Запусти этот же скрипт на EXIT и выбери пункт 2.
+  2. Вставь туда публичный ключ ENTRY, показанный выше.
+  3. EXIT завершит настройку и покажет свой публичный ключ.
+
+ЭТО ОКНО ENTRY НЕ ЗАКРЫВАЙ. После настройки EXIT вернись сюда
+и вставь его публичный ключ. Скрипт продолжит настройку без повторного
+запроса IP, порта и параметров qWDTT.
+EOF2
+    exit_pub="$(wait_for_public_key 'Вставь публичный ключ EXIT')"
     backup_file "$WG_CONF"
     cat > "$WG_CONF" <<EOF2
 [Interface]
@@ -197,6 +225,7 @@ PersistentKeepalive = 25
 EOF2
     chmod 600 "$WG_CONF"
 
+    backup_file /usr/local/sbin/wdtt-routing-firewall
     write_entry_routing_script "$if_a" "$if_b" "$net_a" "$net_b"
 
     backup_file /etc/systemd/system/wdtt-routing-firewall.service
@@ -245,19 +274,10 @@ setup_exit() {
     install_packages
     ensure_key
 
-    local entry_pub port wan_if net_a net_b
-    entry_pub="$(ask 'Публичный ключ входного VPS (ENTRY); Enter, если ещё не получил')"
-    if [[ -z "$entry_pub" ]]; then
-        cat <<EOF2
-
-Ключ этого EXIT уже создан и сохранён.
-Скопируй показанный выше ПУБЛИЧНЫЙ КЛЮЧ EXIT.
-Теперь настрой ENTRY, вставив туда ключ EXIT. Затем снова запусти этот скрипт,
-выбери EXIT и введи публичный ключ ENTRY — настройка завершится.
-EOF2
-        return 0
-    fi
-    [[ "$entry_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]] || die "Похоже, публичный ключ WireGuard введён неверно"
+    local entry_pub port wan_if net_a net_b exit_pub
+    exit_pub="$(wg pubkey < "$WG_KEY")"
+    printf '\nПУБЛИЧНЫЙ КЛЮЧ EXIT (его нужно будет вставить в ожидающее окно ENTRY):\n%s\n' "$exit_pub"
+    entry_pub="$(wait_for_public_key 'Вставь публичный ключ ENTRY')"
     port="$(ask 'UDP-порт WireGuard' "$WG_PORT_DEFAULT")"
     [[ "$port" =~ ^[0-9]+$ ]] && ((port > 0 && port < 65536)) || die "Некорректный порт"
     wan_if="$(ip -4 route show default | awk 'NR==1 {print $5}')"
@@ -280,12 +300,15 @@ AllowedIPs = 10.200.0.1/32, $net_a, $net_b
 EOF2
     chmod 600 "$WG_CONF"
 
+    local old_ip_forward
+    old_ip_forward="$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo 0)"
     backup_file /etc/sysctl.d/99-wg-exit.conf
     cat > /etc/sysctl.d/99-wg-exit.conf <<'EOF2'
 net.ipv4.ip_forward = 1
 EOF2
     sysctl --system >/dev/null
 
+    backup_file /usr/local/sbin/wg-exit-firewall
     cat > /usr/local/sbin/wg-exit-firewall <<EOF2
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -308,6 +331,10 @@ iptables -C FORWARD -i "\$WAN_IF" -o "\$WG_IF" -m conntrack --ctstate ESTABLISHE
     iptables -I FORWARD 1 -i "\$WAN_IF" -o "\$WG_IF" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 EOF2
     chmod 700 /usr/local/sbin/wg-exit-firewall
+    install -d -m 700 /var/lib/wdtt-chain-setup
+    printf 'ROLE=exit\nWAN_IF=%q\nNET_A=%q\nNET_B=%q\nPORT=%q\nIP_FORWARD_BEFORE=%q\nKEY_CREATED=%q\n' \
+        "$wan_if" "$net_a" "$net_b" "$port" "$old_ip_forward" "$KEY_CREATED" > /var/lib/wdtt-chain-setup/state
+    chmod 600 /var/lib/wdtt-chain-setup/state
 
     backup_file /etc/systemd/system/wg-exit-firewall.service
     cat > /etc/systemd/system/wg-exit-firewall.service <<'EOF2'
@@ -334,6 +361,81 @@ EOF2
     printf 'UDP-порт: %s\nВнешний интерфейс: %s\n' "$port" "$wan_if"
     printf 'Не забудь разрешить UDP/%s в панели firewall хостинг-провайдера.\n' "$port"
     printf 'Проверка: wg show %s\n' "$WG_IF"
+}
+
+rollback_setup() {
+    need_root
+    echo
+    warn "Будут удалены настройки WDTT/WireGuard, созданные этим скриптом на ЭТОМ сервере."
+    warn "На втором VPS откат нужно выполнить отдельно. qWDTT сам по себе удаляться не будет."
+    read -r -p "Для подтверждения введи REMOVE: " confirm
+    [[ "$confirm" == "REMOVE" ]] || { echo "Отменено."; return 0; }
+
+    if [[ -f "$WG_CONF" ]]; then
+        systemctl disable --now "wg-quick@${WG_IF}.service" 2>/dev/null || true
+    fi
+
+    # Load exact parameters saved during setup, so custom subnets/interfaces/port roll back correctly.
+    local ROLE="" IF_A="wdtt0" IF_B="wdttraw0" NET_A="10.66.0.0/16" NET_B="10.70.0.0/16" WAN_IF="" PORT="$WG_PORT_DEFAULT" IP_FORWARD_BEFORE="" KEY_CREATED="0"
+    if [[ -r /var/lib/wdtt-chain-setup/state ]]; then
+        # State file is generated by this script and contains shell-escaped values only.
+        source /var/lib/wdtt-chain-setup/state
+    fi
+    [[ -n "$WAN_IF" ]] || WAN_IF="$(ip -4 route show default | awk 'NR==1 {print $5}')"
+
+    # Remove only rules/chains installed for this setup; unrelated firewall rules remain.
+    if iptables -nL WDTT_WG_GUARD >/dev/null 2>&1; then
+        while iptables -C FORWARD -j WDTT_WG_GUARD 2>/dev/null; do iptables -D FORWARD -j WDTT_WG_GUARD; done
+        iptables -F WDTT_WG_GUARD 2>/dev/null || true
+        iptables -X WDTT_WG_GUARD 2>/dev/null || true
+    fi
+    for net in "$NET_A" "$NET_B"; do
+        while iptables -C FORWARD -s "$net" ! -o "$WG_IF" -j DROP 2>/dev/null; do iptables -D FORWARD -s "$net" ! -o "$WG_IF" -j DROP; done
+        while iptables -C FORWARD -s "$net" -o "$WG_IF" -j ACCEPT 2>/dev/null; do iptables -D FORWARD -s "$net" -o "$WG_IF" -j ACCEPT; done
+        while iptables -C FORWARD -i "$WG_IF" -d "$net" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; do iptables -D FORWARD -i "$WG_IF" -d "$net" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; done
+        if [[ -n "$WAN_IF" ]]; then
+            while iptables -C FORWARD -i "$WG_IF" -o "$WAN_IF" -s "$net" -j ACCEPT 2>/dev/null; do iptables -D FORWARD -i "$WG_IF" -o "$WAN_IF" -s "$net" -j ACCEPT; done
+            while iptables -t nat -C POSTROUTING -s "$net" -o "$WAN_IF" -j MASQUERADE 2>/dev/null; do iptables -t nat -D POSTROUTING -s "$net" -o "$WAN_IF" -j MASQUERADE; done
+        fi
+    done
+    if [[ -n "$WAN_IF" ]]; then
+        while iptables -C FORWARD -i "$WAN_IF" -o "$WG_IF" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; do iptables -D FORWARD -i "$WAN_IF" -o "$WG_IF" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; done
+    fi
+    for iface in "$IF_A" "$IF_B"; do
+        while ip6tables -C FORWARD -i "$iface" -j DROP 2>/dev/null; do ip6tables -D FORWARD -i "$iface" -j DROP; done
+    done
+    while iptables -C INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null; do iptables -D INPUT -p udp --dport "$PORT" -j ACCEPT; done
+
+    while ip rule del priority "$PREF_A" 2>/dev/null; do :; done
+    while ip rule del priority "$PREF_B" 2>/dev/null; do :; done
+    ip route flush table "$TABLE" 2>/dev/null || true
+
+    systemctl disable --now wdtt-routing-firewall.service wg-exit-firewall.service 2>/dev/null || true
+    systemctl daemon-reload
+
+    restore_or_remove /etc/systemd/system/wdtt.service.d/routing-firewall.conf
+    restore_or_remove /etc/systemd/system/wg-quick@wg-exit.service.d/routing-firewall.conf
+    restore_or_remove /etc/systemd/system/wdtt-routing-firewall.service
+    restore_or_remove /etc/systemd/system/wg-exit-firewall.service
+    restore_or_remove /usr/local/sbin/wdtt-routing-firewall
+    restore_or_remove /usr/local/sbin/wg-exit-firewall
+    restore_or_remove /etc/sysctl.d/99-wg-exit.conf
+    restore_or_remove "$WG_CONF"
+    if [[ "$KEY_CREATED" == "1" ]]; then
+        rm -f "$WG_KEY"
+        log "Удалён приватный ключ, созданный этим скриптом."
+    fi
+    rm -rf /var/lib/wdtt-chain-setup
+
+    rmdir /etc/systemd/system/wdtt.service.d 2>/dev/null || true
+    rmdir /etc/systemd/system/wg-quick@wg-exit.service.d 2>/dev/null || true
+    systemctl daemon-reload
+    sysctl --system >/dev/null 2>&1 || true
+    if [[ "$ROLE" == "exit" && "$IP_FORWARD_BEFORE" =~ ^[01]$ ]]; then
+        sysctl -w "net.ipv4.ip_forward=$IP_FORWARD_BEFORE" >/dev/null 2>&1 || true
+    fi
+    log "Откат завершён. qWDTT и его исходные настройки не удалялись."
+    warn "Откат выполнен только на этом VPS. Для полного возврата исходной схемы повтори пункт 4 на втором сервере."
 }
 
 setup_check() {
@@ -375,6 +477,7 @@ WDTT two-VPS setup v${SCRIPT_VERSION}
   bash $0 entry    — настроить входной сервер с qWDTT
   bash $0 exit     — настроить выходной сервер
   bash $0 check    — проверить состояние конфигурации
+  bash $0 rollback — удалить настройки этого скрипта на текущем сервере
 
 Ключ WireGuard создаётся автоматически при выборе ENTRY или EXIT.
 Если ключ второго сервера ещё неизвестен, нажми Enter на запросе ключа:
@@ -393,14 +496,16 @@ interactive_menu() {
     echo "  1) ENTRY — входной сервер (на нём установлен qWDTT)"
     echo "  2) EXIT  — выходной сервер (через него клиенты выходят в интернет)"
     echo "  3) Проверить текущую конфигурацию"
+    echo "  4) Удалить настройки этого скрипта (откат)"
     echo "  0) Выход"
     echo
     local choice
-    read -r -p "Выбери пункт [0-3]: " choice
+    read -r -p "Выбери пункт [0-4]: " choice
     case "$choice" in
         1) setup_entry ;;
         2) setup_exit ;;
         3) setup_check ;;
+        4) rollback_setup ;;
         0) echo "Выход." ;;
         *) die "Неизвестный пункт меню" ;;
     esac
@@ -411,6 +516,7 @@ case "${1:-}" in
     entry) setup_entry ;;
     exit) setup_exit ;;
     check) setup_check ;;
+    rollback) rollback_setup ;;
     help|-h|--help) usage ;;
     "") interactive_menu ;;
     *) usage; exit 2 ;;
