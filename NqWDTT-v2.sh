@@ -3,7 +3,7 @@
 # Usage: bash wdtt-chain-setup.sh keygen | entry | exit
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2.2"
+SCRIPT_VERSION="2.3"
 WG_IF="wg-exit"
 WG_PORT_DEFAULT="51820"
 WG_KEY="/etc/wireguard/wg-exit.key"
@@ -213,24 +213,94 @@ def load_template(conn):
     return obj
 
 
+def command_ensure_inbound():
+    """Create or normalize the dedicated qWDTT tunnel inbound in 3x-ui SQLite."""
+    if not os.path.isfile(DB):
+        fail(f"Не найдена база 3x-ui: {DB}")
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(inbounds)")}
+        required = {"id", "user_id", "enable", "remark", "listen", "port", "protocol",
+                    "settings", "stream_settings", "tag", "sniffing"}
+        if not required.issubset(columns):
+            fail("Структура таблицы inbounds не соответствует ожидаемой схеме 3x-ui")
+
+        by_tag = conn.execute("SELECT id, port FROM inbounds WHERE tag=?", (IN_TAG,)).fetchall()
+        by_port = conn.execute("SELECT id, tag FROM inbounds WHERE port=?", (12345,)).fetchall()
+        if len(by_tag) > 1:
+            fail(f"В базе найдено несколько inbound с tag={IN_TAG}; исправь дубликаты вручную")
+        if by_tag and any(row[0] != by_tag[0][0] for row in by_port):
+            fail("Порт 12345 занят другим inbound 3x-ui; автоматическое изменение отменено")
+        if not by_tag and by_port:
+            fail(f"Порт 12345 уже занят inbound tag={by_port[0][1]!r}; другой inbound не изменён")
+
+        values = {
+            "enable": 1,
+            "remark": IN_TAG,
+            "listen": "",
+            "port": 12345,
+            "protocol": "tunnel",
+            "settings": json.dumps({"portMap": {}, "allowedNetwork": "tcp,udp", "followRedirect": True}, separators=(",", ":")),
+            "stream_settings": json.dumps({"security": "none", "sockopt": {"tproxy": "tproxy", "tcpcongestion": "bbr"}}, separators=(",", ":")),
+            "tag": IN_TAG,
+            "sniffing": json.dumps({"enabled": False}, separators=(",", ":")),
+        }
+        if by_tag:
+            inbound_id = by_tag[0][0]
+            current = conn.execute("SELECT " + ",".join(values) + " FROM inbounds WHERE id=?", (inbound_id,)).fetchone()
+            if current and all(current[i] == values[k] for i, k in enumerate(values)):
+                print("UNCHANGED")
+                return
+        backup = backup_db(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        if by_tag:
+            assignments = ",".join(f"{key}=?" for key in values)
+            conn.execute(f"UPDATE inbounds SET {assignments} WHERE id=?", (*values.values(), inbound_id))
+            action = f"обновлён существующий inbound id={inbound_id}"
+        else:
+            user_row = conn.execute("SELECT user_id FROM inbounds ORDER BY id LIMIT 1").fetchone()
+            user_id = user_row[0] if user_row and user_row[0] is not None else 1
+            insert_values = {"user_id": user_id, "up": 0, "down": 0, "total": 0,
+                             "expiry_time": 0, "traffic_reset": "never", "traffic_reset_day": 1,
+                             "last_traffic_reset_time": 0}
+            insert_values.update(values)
+            insert_values = {k: v for k, v in insert_values.items() if k in columns}
+            keys = list(insert_values)
+            cur = conn.execute(f"INSERT INTO inbounds ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})",
+                               tuple(insert_values[k] for k in keys))
+            inbound_id = cur.lastrowid
+            action = f"создан inbound id={inbound_id}"
+        conn.commit()
+        check = conn.execute("SELECT protocol, port, tag, settings, stream_settings, sniffing, enable FROM inbounds WHERE id=?", (inbound_id,)).fetchone()
+        if not check or check[0] != "tunnel" or check[1] != 12345 or check[2] != IN_TAG or check[6] != 1:
+            fail("Проверка созданного inbound в SQLite не прошла")
+        print(backup)
+        print(action, file=sys.stderr)
+    except Exception:
+        try: conn.rollback()
+        except Exception: pass
+        raise
+    finally:
+        conn.close()
+
+
 def validate_inbound():
     cfg = load_runtime()
-    found = None
-    for item in cfg.get("inbounds", []):
-        if item.get("tag") == IN_TAG:
-            found = item
-            break
-    if not found:
-        fail(f"В runtime config не найден inbound {IN_TAG}. Сначала создай его в 3x-ui и проверь, что он загружен Xray.")
+    matches = [item for item in cfg.get("inbounds", []) if isinstance(item, dict) and item.get("tag") == IN_TAG]
+    if len(matches) != 1:
+        fail(f"В runtime config ожидался ровно один inbound {IN_TAG}, найдено: {len(matches)}")
+    found = matches[0]
     if found.get("protocol") != "tunnel" or int(found.get("port", 0)) != 12345:
         fail(f"Inbound {IN_TAG} должен быть protocol=tunnel, port=12345")
     settings = found.get("settings", {})
     sockopt = found.get("streamSettings", {}).get("sockopt", {})
     if settings.get("followRedirect") is not True or sockopt.get("tproxy") != "tproxy":
         fail(f"Inbound {IN_TAG}: требуются settings.followRedirect=true и streamSettings.sockopt.tproxy=tproxy")
-    allowed = settings.get("allowedNetwork", "tcp,udp")
-    if not all(proto in str(allowed).lower() for proto in ("tcp", "udp")):
+    allowed = str(settings.get("allowedNetwork", "")).lower()
+    if "tcp" not in allowed or "udp" not in allowed:
         fail(f"Inbound {IN_TAG}: allowedNetwork должен включать tcp и udp")
+    return found
 
 
 def backup_db(conn):
@@ -406,9 +476,11 @@ def command_restore(path):
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        fail("Usage: list | apply TAG | remove | verify TAG | restore BACKUP")
+        fail("Usage: ensure-inbound | check-inbound | list | apply TAG | remove | verify TAG | restore BACKUP")
     cmd = sys.argv[1]
-    if cmd == "list": command_list()
+    if cmd == "ensure-inbound": command_ensure_inbound()
+    elif cmd == "check-inbound": validate_inbound(); print("OK")
+    elif cmd == "list": command_list()
     elif cmd == "apply" and len(sys.argv) == 3: command_apply(sys.argv[2])
     elif cmd == "remove": command_remove()
     elif cmd == "verify" and len(sys.argv) == 3: command_verify(sys.argv[2])
@@ -615,9 +687,43 @@ setup_entry_xray() {
 
     backup_file "$XRAY_HELPER"
     write_xray_template_helper
+
+    # Create or normalize the inbound through the 3x-ui database, not the generated runtime JSON.
+    local inbound_backup_path=""
+    log "Проверка и автоматическое создание inbound $XRAY_IN_TAG"
+    systemctl stop "$XRAY_SERVICE"
+    if ! inbound_backup_path="$(python3 "$XRAY_HELPER" ensure-inbound)"; then
+        systemctl start "$XRAY_SERVICE" || true
+        die "Не удалось создать/проверить inbound в SQLite 3x-ui. Существующие подключения не изменены."
+    fi
+    if ! systemctl start "$XRAY_SERVICE"; then
+        systemctl stop "$XRAY_SERVICE" 2>/dev/null || true
+        [[ -n "$inbound_backup_path" && "$inbound_backup_path" != UNCHANGED ]] && python3 "$XRAY_HELPER" restore "$inbound_backup_path" || true
+        systemctl start "$XRAY_SERVICE" || true
+        die "3x-ui не запустился после создания inbound; база восстановлена из резервной копии."
+    fi
+    local inbound_ready=0
+    for ((n=1; n<=45; n++)); do
+        if systemctl is-active --quiet "$XRAY_SERVICE" && python3 "$XRAY_HELPER" check-inbound >/dev/null 2>&1; then
+            inbound_ready=1; break
+        fi
+        sleep 1
+    done
+    if (( inbound_ready == 0 )); then
+        systemctl stop "$XRAY_SERVICE" 2>/dev/null || true
+        [[ -n "$inbound_backup_path" && "$inbound_backup_path" != UNCHANGED ]] && python3 "$XRAY_HELPER" restore "$inbound_backup_path" || true
+        systemctl start "$XRAY_SERVICE" || true
+        die "3x-ui не сформировал корректный runtime inbound. База восстановлена из резервной копии."
+    fi
+
     local -a OUTBOUND_LINES=()
     mapfile -t OUTBOUND_LINES < <(python3 "$XRAY_HELPER" list)
-    ((${#OUTBOUND_LINES[@]} > 0)) || die "Не удалось получить список исходящих Xray. Проверь inbound $XRAY_IN_TAG и xrayTemplateConfig."
+    if ((${#OUTBOUND_LINES[@]} == 0)); then
+        systemctl stop "$XRAY_SERVICE" 2>/dev/null || true
+        [[ -n "$inbound_backup_path" && "$inbound_backup_path" != UNCHANGED ]] && python3 "$XRAY_HELPER" restore "$inbound_backup_path" || true
+        systemctl start "$XRAY_SERVICE" || true
+        die "Не удалось получить список исходящих Xray; база восстановлена из резервной копии."
+    fi
     printf '\nДоступные исходящие подключения Xray:\n'
     for line in "${OUTBOUND_LINES[@]}"; do
         n=$((n+1))
@@ -632,12 +738,13 @@ setup_entry_xray() {
     log "Резервирование SQLite и сохранение правила $XRAY_IN_TAG → $selected"
     systemctl stop "$XRAY_SERVICE"
     if ! backup_path="$(python3 "$XRAY_HELPER" apply "$selected")"; then
+        [[ -n "$inbound_backup_path" && "$inbound_backup_path" != UNCHANGED ]] && python3 "$XRAY_HELPER" restore "$inbound_backup_path" || true
         systemctl start "$XRAY_SERVICE" || true
-        die "Не удалось изменить xrayTemplateConfig. База не должна быть повреждена; сервис 3x-ui запущен повторно."
+        die "Не удалось изменить xrayTemplateConfig. База восстановлена к исходному состоянию."
     fi
     if ! systemctl start "$XRAY_SERVICE"; then
         systemctl stop "$XRAY_SERVICE" 2>/dev/null || true
-        python3 "$XRAY_HELPER" restore "$backup_path" || true
+        python3 "$XRAY_HELPER" restore "${inbound_backup_path:-$backup_path}" || true
         systemctl start "$XRAY_SERVICE" || true
         die "3x-ui не запустился после изменения шаблона; SQLite восстановлена из резервной копии."
     fi
@@ -650,7 +757,7 @@ setup_entry_xray() {
     done
     if (( verified == 0 )); then
         systemctl stop "$XRAY_SERVICE" 2>/dev/null || true
-        python3 "$XRAY_HELPER" restore "$backup_path" || true
+        python3 "$XRAY_HELPER" restore "${inbound_backup_path:-$backup_path}" || true
         systemctl start "$XRAY_SERVICE" || true
         die "Runtime config Xray не подтвердил новое правило. Шаблон восстановлен из резервной копии."
     fi
@@ -686,7 +793,7 @@ EOF2
     if ! systemctl restart wdtt-xray-routing.service; then
         cleanup_xray_packet_path "$if_a" "$if_b"
         systemctl stop "$XRAY_SERVICE" 2>/dev/null || true
-        python3 "$XRAY_HELPER" restore "$backup_path" || true
+        python3 "$XRAY_HELPER" restore "${inbound_backup_path:-$backup_path}" || true
         systemctl start "$XRAY_SERVICE" || true
         die "Не удалось установить TPROXY-маршрутизацию. Конфигурация Xray восстановлена; проверь journalctl -u wdtt-xray-routing.service -n 80"
     fi
@@ -706,7 +813,8 @@ EOF2
     printf '\n=== ENTRY VPS ГОТОВ: ЛОКАЛЬНЫЙ XRAY ===\n'
     printf 'qWDTT inbound: %s, TCP+UDP, порт %s\n' "$XRAY_IN_TAG" "$XRAY_PORT"
     printf 'Xray outbound: %s\n' "$selected"
-    printf 'SQLite backup: %s\n' "$backup_path"
+    printf 'SQLite backup (inbound before setup): %s\n' "${inbound_backup_path:-UNCHANGED}"
+    printf 'SQLite backup (routing before apply): %s\n' "$backup_path"
     printf 'Проверка TPROXY: ip rule show; iptables -t mangle -S WDTT_XRAY_TPROXY\n'
     printf 'Проверка правила Xray: python3 %s verify %s\n' "$XRAY_HELPER" "$selected"
 }
