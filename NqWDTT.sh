@@ -3,7 +3,7 @@
 # Usage: bash wdtt-chain-setup.sh keygen | entry | exit
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2.7"
+SCRIPT_VERSION="2.8"
 WG_IF="wg-exit"
 WG_PORT_DEFAULT="51820"
 WG_KEY="/etc/wireguard/wg-exit.key"
@@ -201,7 +201,7 @@ def load_runtime():
 
 
 def load_template(conn):
-    rows = conn.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchall()
+    rows = conn.execute('SELECT value FROM settings WHERE "key"=?', ("xrayTemplateConfig",)).fetchall()
     if len(rows) != 1 or not rows[0][0]:
         fail("В SQLite не найдено непустое значение settings.xrayTemplateConfig")
     try:
@@ -211,6 +211,56 @@ def load_template(conn):
     if not isinstance(obj, dict):
         fail("xrayTemplateConfig должен быть JSON-объектом")
     return obj
+
+
+def bootstrap_template(conn):
+    """Seed a missing/blank 3x-ui Xray template from its generated runtime config.
+
+    On a fresh 3x-ui installation the settings row may not exist until the
+    operator saves a custom Xray template in the panel. Runtime config is the
+    authoritative initial baseline in that case.
+    """
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(settings)")}
+    if not {"key", "value"}.issubset(columns):
+        fail("Структура таблицы settings не содержит поля key/value")
+
+    rows = conn.execute('SELECT value FROM settings WHERE "key"=?', ("xrayTemplateConfig",)).fetchall()
+    if len(rows) > 1:
+        fail("В settings найдено несколько строк xrayTemplateConfig; автоматическая инициализация отменена")
+    if len(rows) == 1 and rows[0][0]:
+        # Do not overwrite an existing custom template, even if it is unusual.
+        try:
+            existing = json.loads(rows[0][0])
+        except Exception as e:
+            fail(f"Существующий xrayTemplateConfig содержит некорректный JSON: {e}")
+        if not isinstance(existing, dict):
+            fail("Существующий xrayTemplateConfig должен быть JSON-объектом")
+        return False
+
+    runtime = load_runtime()
+    if not isinstance(runtime, dict) or not isinstance(runtime.get("outbounds"), list) or not runtime["outbounds"]:
+        fail("Нельзя создать xrayTemplateConfig: runtime config не содержит outbounds")
+    if not any(isinstance(x, dict) and isinstance(x.get("tag"), str) and x.get("tag") for x in runtime["outbounds"]):
+        fail("Нельзя создать xrayTemplateConfig: в runtime config нет outbound с tag")
+
+    payload = json.dumps(runtime, ensure_ascii=False, indent=2)
+    if rows:
+        conn.execute('UPDATE settings SET value=? WHERE "key"=?', (payload, "xrayTemplateConfig"))
+    else:
+        conn.execute('INSERT INTO settings ("key", value) VALUES (?, ?)', ("xrayTemplateConfig", payload))
+    conn.commit()
+
+    check = conn.execute('SELECT value FROM settings WHERE "key"=?', ("xrayTemplateConfig",)).fetchall()
+    if len(check) != 1 or not check[0][0]:
+        fail("Не удалось создать settings.xrayTemplateConfig из runtime config")
+    try:
+        seeded = json.loads(check[0][0])
+    except Exception as e:
+        fail(f"Созданный xrayTemplateConfig не читается как JSON: {e}")
+    if not isinstance(seeded, dict) or not isinstance(seeded.get("outbounds"), list):
+        fail("Созданный xrayTemplateConfig имеет неожиданную структуру")
+    print("[+] В SQLite отсутствовал Xray-шаблон: создана начальная копия из runtime config.", file=sys.stderr)
+    return True
 
 
 def command_ensure_inbound():
@@ -356,8 +406,13 @@ def save_template(conn, obj):
 
 def command_list():
     validate_inbound()
-    conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
+    # Writable connection is intentional: on a clean 3x-ui install the
+    # xrayTemplateConfig setting can be absent/blank. Seed it once from the
+    # generated config; an existing non-empty custom template is never replaced.
+    conn = sqlite3.connect(DB, timeout=30)
     try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        bootstrap_template(conn)
         obj = load_template(conn)
     finally:
         conn.close()
