@@ -3,7 +3,7 @@
 # Usage: bash wdtt-chain-setup.sh keygen | entry | exit
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2.9.1"
+SCRIPT_VERSION="2.9.2"
 WG_IF="wg-exit"
 WG_PORT_DEFAULT="51820"
 WG_KEY="/etc/wireguard/wg-exit.key"
@@ -882,12 +882,35 @@ setup_entry_xray() {
     systemctl is-active --quiet "$XRAY_SERVICE" || die "Сервис $XRAY_SERVICE не запущен. Сначала запусти 3x-ui/Xray."
     install_packages
 
-    local PREV_MODE="" PREV_IF_A="wdtt0" PREV_IF_B="wdttraw0" PREV_NET_A="10.66.0.0/16" PREV_NET_B="10.70.0.0/16"
+    # OLD_* describes the immediately preceding setup. ROLLBACK_* preserves
+    # the original script-managed EXIT role across repeated Xray reconfigures.
+    local OLD_ROLE="" OLD_MODE="" OLD_IF_A="wdtt0" OLD_IF_B="wdttraw0"
+    local OLD_NET_A="10.66.0.0/16" OLD_NET_B="10.70.0.0/16"
+    local OLD_WAN_IF="" OLD_PORT="$WG_PORT_DEFAULT" OLD_IP_FORWARD_BEFORE="" OLD_KEY_CREATED="0"
+    local ROLLBACK_ROLE="" ROLLBACK_MODE="" ROLLBACK_WAN_IF="" ROLLBACK_PORT="$WG_PORT_DEFAULT"
+    local ROLLBACK_IP_FORWARD_BEFORE="" ROLLBACK_KEY_CREATED="0"
     if [[ -r /var/lib/wdtt-chain-setup/state ]]; then
         local ROLE="" MODE="" IF_A="wdtt0" IF_B="wdttraw0" NET_A="10.66.0.0/16" NET_B="10.70.0.0/16"
+        local WAN_IF="" PORT="$WG_PORT_DEFAULT" IP_FORWARD_BEFORE="" KEY_CREATED="0"
+        local PREVIOUS_ROLE="" PREVIOUS_MODE="" PREVIOUS_WAN_IF="" PREVIOUS_PORT="$WG_PORT_DEFAULT"
+        local PREVIOUS_IP_FORWARD_BEFORE="" PREVIOUS_KEY_CREATED="0"
         source /var/lib/wdtt-chain-setup/state
-        PREV_MODE="${MODE:-wireguard}"; PREV_IF_A="${IF_A:-wdtt0}"; PREV_IF_B="${IF_B:-wdttraw0}"
-        PREV_NET_A="${NET_A:-10.66.0.0/16}"; PREV_NET_B="${NET_B:-10.70.0.0/16}"
+        OLD_ROLE="${ROLE:-}"; OLD_MODE="${MODE:-}"
+        OLD_IF_A="${IF_A:-wdtt0}"; OLD_IF_B="${IF_B:-wdttraw0}"
+        OLD_NET_A="${NET_A:-10.66.0.0/16}"; OLD_NET_B="${NET_B:-10.70.0.0/16}"
+        OLD_WAN_IF="${WAN_IF:-}"; OLD_PORT="${PORT:-$WG_PORT_DEFAULT}"
+        OLD_IP_FORWARD_BEFORE="${IP_FORWARD_BEFORE:-}"; OLD_KEY_CREATED="${KEY_CREATED:-0}"
+        if [[ "$OLD_MODE" == "xray" && -n "$PREVIOUS_ROLE" ]]; then
+            ROLLBACK_ROLE="$PREVIOUS_ROLE"; ROLLBACK_MODE="$PREVIOUS_MODE"
+            ROLLBACK_WAN_IF="$PREVIOUS_WAN_IF"; ROLLBACK_PORT="${PREVIOUS_PORT:-$WG_PORT_DEFAULT}"
+            ROLLBACK_IP_FORWARD_BEFORE="$PREVIOUS_IP_FORWARD_BEFORE"
+            ROLLBACK_KEY_CREATED="${PREVIOUS_KEY_CREATED:-0}"
+        else
+            ROLLBACK_ROLE="$OLD_ROLE"; ROLLBACK_MODE="$OLD_MODE"
+            ROLLBACK_WAN_IF="$OLD_WAN_IF"; ROLLBACK_PORT="$OLD_PORT"
+            ROLLBACK_IP_FORWARD_BEFORE="$OLD_IP_FORWARD_BEFORE"
+            ROLLBACK_KEY_CREATED="$OLD_KEY_CREATED"
+        fi
     fi
 
     local if_a if_b selected backup_path line n=0 choice outbound_raw i
@@ -1029,13 +1052,20 @@ EOF2
         die "Не удалось установить TPROXY-маршрутизацию. Проверь journalctl -u wdtt-xray-routing.service -n 80; результат отката указан выше."
     fi
 
-    if [[ "$PREV_MODE" == "wireguard" ]]; then
-        cleanup_wg_entry_mode "$PREV_IF_A" "$PREV_IF_B" "$PREV_NET_A" "$PREV_NET_B"
-        systemctl disable --now wg-quick@wg-exit.service 2>/dev/null || true
+    if [[ "$OLD_ROLE" == "entry" && "$OLD_MODE" == "wireguard" ]]; then
+        cleanup_wg_entry_mode "$OLD_IF_A" "$OLD_IF_B" "$OLD_NET_A" "$OLD_NET_B"
+    elif [[ "$OLD_ROLE" == "exit" && "$OLD_MODE" == "wireguard-exit" ]]; then
+        # EXIT-mode wg-quick installs AllowedIPs routes for the qWDTT pools.
+        # Stop only the script-managed unit recorded by the prior state. This
+        # removes those routes while keeping its config available for rollback.
+        log "Отключение прежнего режима EXIT WireGuard: удаляем его маршруты, сохраняя конфиг для отката"
+        systemctl disable --now wg-exit-firewall.service wg-quick@wg-exit.service 2>/dev/null || true
     fi
     install -d -m 700 /var/lib/wdtt-chain-setup
-    printf 'ROLE=entry\nMODE=xray\nIF_A=%q\nIF_B=%q\nNET_A=%q\nNET_B=%q\nPORT=%q\nOUTBOUND=%q\nKEY_CREATED=0\n' \
-        "$if_a" "$if_b" "$PREV_NET_A" "$PREV_NET_B" "$XRAY_PORT" "$selected" > /var/lib/wdtt-chain-setup/state
+    printf 'ROLE=entry\nMODE=xray\nIF_A=%q\nIF_B=%q\nNET_A=%q\nNET_B=%q\nPORT=%q\nOUTBOUND=%q\nKEY_CREATED=0\nPREVIOUS_ROLE=%q\nPREVIOUS_MODE=%q\nPREVIOUS_WAN_IF=%q\nPREVIOUS_PORT=%q\nPREVIOUS_IP_FORWARD_BEFORE=%q\nPREVIOUS_KEY_CREATED=%q\n' \
+        "$if_a" "$if_b" "$OLD_NET_A" "$OLD_NET_B" "$XRAY_PORT" "$selected" \
+        "$ROLLBACK_ROLE" "$ROLLBACK_MODE" "$ROLLBACK_WAN_IF" "$ROLLBACK_PORT" \
+        "$ROLLBACK_IP_FORWARD_BEFORE" "$ROLLBACK_KEY_CREATED" > /var/lib/wdtt-chain-setup/state
     chmod 600 /var/lib/wdtt-chain-setup/state
 
     # Re-run after removing WG's higher-priority source policy rules.
@@ -1339,8 +1369,16 @@ rollback_setup() {
     # Load the role/mode before touching WireGuard: local-Xray mode must not
     # disable a user-managed wg-exit unit just because its config file exists.
     local ROLE="" MODE="" IF_A="wdtt0" IF_B="wdttraw0" NET_A="10.66.0.0/16" NET_B="10.70.0.0/16" WAN_IF="" PORT="$WG_PORT_DEFAULT" IP_FORWARD_BEFORE="" KEY_CREATED="0"
+    local PREVIOUS_ROLE="" PREVIOUS_MODE="" PREVIOUS_WAN_IF="" PREVIOUS_PORT="$WG_PORT_DEFAULT"
+    local PREVIOUS_IP_FORWARD_BEFORE="" PREVIOUS_KEY_CREATED="0" RESTORE_PREVIOUS_EXIT=0
     if [[ -r /var/lib/wdtt-chain-setup/state ]]; then
         source /var/lib/wdtt-chain-setup/state
+    fi
+    if [[ "$MODE" == "xray" && "$PREVIOUS_ROLE" == "exit" && "$PREVIOUS_MODE" == "wireguard-exit" && -s "$WG_CONF" ]]; then
+        RESTORE_PREVIOUS_EXIT=1
+        # Use the actual EXIT WAN interface when cleaning its old forwarding rules.
+        WAN_IF="${PREVIOUS_WAN_IF:-$WAN_IF}"
+        PORT="${PREVIOUS_PORT:-$PORT}"
     fi
     if [[ "$MODE" != "xray" && -f "$WG_CONF" ]]; then
         systemctl disable --now "wg-quick@${WG_IF}.service" 2>/dev/null || true
@@ -1401,7 +1439,27 @@ rollback_setup() {
         rm -f "$WG_KEY"
         log "Удалён приватный ключ, созданный этим скриптом."
     fi
-    rm -rf /var/lib/wdtt-chain-setup
+
+    if (( RESTORE_PREVIOUS_EXIT )); then
+        # The Xray conversion only stopped these units; the old EXIT config and
+        # service files were deliberately retained so an explicit rollback can
+        # restore the previous role without reconstructing private-key material.
+        systemctl daemon-reload
+        if systemctl enable wg-quick@wg-exit.service wg-exit-firewall.service \
+            && systemctl restart wg-quick@wg-exit.service \
+            && systemctl restart wg-exit-firewall.service; then
+            printf 'ROLE=exit\nMODE=wireguard-exit\nWAN_IF=%q\nNET_A=%q\nNET_B=%q\nPORT=%q\nIP_FORWARD_BEFORE=%q\nKEY_CREATED=%q\n' \
+                "$PREVIOUS_WAN_IF" "$NET_A" "$NET_B" "$PREVIOUS_PORT" \
+                "$PREVIOUS_IP_FORWARD_BEFORE" "$PREVIOUS_KEY_CREATED" > /var/lib/wdtt-chain-setup/state
+            chmod 600 /var/lib/wdtt-chain-setup/state
+            log "Предыдущий режим EXIT WireGuard восстановлен."
+        else
+            warn "Не удалось полностью восстановить прежний EXIT WireGuard. Проверь wg-quick@wg-exit и wg-exit-firewall."
+            rm -rf /var/lib/wdtt-chain-setup
+        fi
+    else
+        rm -rf /var/lib/wdtt-chain-setup
+    fi
 
     rmdir /etc/systemd/system/wdtt.service.d 2>/dev/null || true
     rmdir /etc/systemd/system/wg-quick@wg-exit.service.d 2>/dev/null || true
