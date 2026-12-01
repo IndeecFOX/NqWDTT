@@ -3,7 +3,7 @@
 # Usage: bash wdtt-chain-setup.sh keygen | entry | exit
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2.8"
+SCRIPT_VERSION="2.9.1"
 WG_IF="wg-exit"
 WG_PORT_DEFAULT="51820"
 WG_KEY="/etc/wireguard/wg-exit.key"
@@ -214,11 +214,12 @@ def load_template(conn):
 
 
 def bootstrap_template(conn):
-    """Seed a missing/blank 3x-ui Xray template from its generated runtime config.
+    """Seed or sanitize the 3x-ui template without duplicating DB-managed inbound.
 
-    On a fresh 3x-ui installation the settings row may not exist until the
-    operator saves a custom Xray template in the panel. Runtime config is the
-    authoritative initial baseline in that case.
+    3x-ui generates inbounds from SQLite. Copying a generated runtime inbound
+    into xrayTemplateConfig makes 3x-ui append the same inbound a second time.
+    The qWDTT inbound is owned by this installer, so remove its tag from the
+    template both on first bootstrap and on later runs.
     """
     columns = {r[1] for r in conn.execute("PRAGMA table_info(settings)")}
     if not {"key", "value"}.issubset(columns):
@@ -228,13 +229,27 @@ def bootstrap_template(conn):
     if len(rows) > 1:
         fail("В settings найдено несколько строк xrayTemplateConfig; автоматическая инициализация отменена")
     if len(rows) == 1 and rows[0][0]:
-        # Do not overwrite an existing custom template, even if it is unusual.
+        # Preserve the user's template, but never let our DB-managed inbound
+        # also live in the template: 3x-ui appends SQLite inbounds at runtime.
         try:
             existing = json.loads(rows[0][0])
         except Exception as e:
             fail(f"Существующий xrayTemplateConfig содержит некорректный JSON: {e}")
         if not isinstance(existing, dict):
             fail("Существующий xrayTemplateConfig должен быть JSON-объектом")
+        inbounds = existing.get("inbounds", [])
+        if inbounds is not None and not isinstance(inbounds, list):
+            fail("Поле inbounds в xrayTemplateConfig должно быть массивом")
+        before = len(inbounds or [])
+        existing["inbounds"] = [x for x in (inbounds or [])
+                                 if not (isinstance(x, dict) and x.get("tag") == IN_TAG)]
+        removed = before - len(existing["inbounds"])
+        if removed:
+            payload = json.dumps(existing, ensure_ascii=False, indent=2)
+            conn.execute('UPDATE settings SET value=? WHERE "key"=?', (payload, "xrayTemplateConfig"))
+            conn.commit()
+            print(f"[+] Из xrayTemplateConfig удалено дублирующееся описание inbound {IN_TAG}.", file=sys.stderr)
+            return True
         return False
 
     runtime = load_runtime()
@@ -243,6 +258,20 @@ def bootstrap_template(conn):
     if not any(isinstance(x, dict) and isinstance(x.get("tag"), str) and x.get("tag") for x in runtime["outbounds"]):
         fail("Нельзя создать xrayTemplateConfig: в runtime config нет outbound с tag")
 
+    # Runtime inbounds backed by SQLite must not be copied into the template.
+    # At minimum strip the dedicated qWDTT inbound that this script manages.
+    runtime_inbounds = runtime.get("inbounds", [])
+    if runtime_inbounds is not None and not isinstance(runtime_inbounds, list):
+        fail("Нельзя создать xrayTemplateConfig: runtime inbounds должен быть массивом")
+    # All inbounds persisted in 3x-ui's SQLite are generated from that table;
+    # copying them into the template would duplicate them on the next launch.
+    try:
+        db_tags = {row[0] for row in conn.execute(
+            "SELECT tag FROM inbounds WHERE tag IS NOT NULL AND tag != ''").fetchall()}
+    except sqlite3.Error as e:
+        fail(f"Не удалось получить теги inbound из SQLite: {e}")
+    runtime["inbounds"] = [x for x in (runtime_inbounds or [])
+                            if not (isinstance(x, dict) and x.get("tag") in db_tags)]
     payload = json.dumps(runtime, ensure_ascii=False, indent=2)
     if rows:
         conn.execute('UPDATE settings SET value=? WHERE "key"=?', (payload, "xrayTemplateConfig"))
@@ -261,6 +290,38 @@ def bootstrap_template(conn):
         fail("Созданный xrayTemplateConfig имеет неожиданную структуру")
     print("[+] В SQLite отсутствовал Xray-шаблон: создана начальная копия из runtime config.", file=sys.stderr)
     return True
+
+
+def command_sanitize_template():
+    """Remove only the installer-owned inbound from a saved custom template."""
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        rows = conn.execute('SELECT value FROM settings WHERE "key"=?', ("xrayTemplateConfig",)).fetchall()
+        if len(rows) == 0 or (len(rows) == 1 and not rows[0][0]):
+            print("UNCHANGED")
+            return
+        if len(rows) != 1:
+            fail("В settings найдено несколько строк xrayTemplateConfig; исправление отменено")
+        try:
+            obj = json.loads(rows[0][0])
+        except Exception as e:
+            fail(f"xrayTemplateConfig содержит некорректный JSON: {e}")
+        if not isinstance(obj, dict):
+            fail("xrayTemplateConfig должен быть JSON-объектом")
+        inbounds = obj.get("inbounds", [])
+        if inbounds is not None and not isinstance(inbounds, list):
+            fail("Поле inbounds в xrayTemplateConfig должно быть массивом")
+        kept = [x for x in (inbounds or [])
+                if not (isinstance(x, dict) and x.get("tag") == IN_TAG)]
+        removed = len(inbounds or []) - len(kept)
+        if removed:
+            obj["inbounds"] = kept
+            save_template(conn, obj)
+            print(f"[+] Из шаблона удалено {removed} дублирующееся описание inbound {IN_TAG}.", file=sys.stderr)
+        print("SANITIZED" if removed else "UNCHANGED")
+    finally:
+        conn.close()
 
 
 def command_ensure_inbound():
@@ -554,21 +615,27 @@ def command_restore(path):
         result = check.execute("PRAGMA integrity_check").fetchone()
         if not result or result[0] != "ok":
             fail(f"Резервная копия SQLite повреждена: {result!r}")
-        load_template(check)
+        # A pre-bootstrap backup is valid even when xrayTemplateConfig did not
+        # exist yet. Rollback validates SQLite integrity, not optional settings.
+        check.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='inbounds'").fetchone()
     finally:
         check.close()
-    shutil.copy2(path, DB)
+    # x-ui must be stopped by the caller. Remove stale sidecars before replacing
+    # the main database so an old WAL cannot be replayed against the restored DB.
     for suffix in ("-wal", "-shm"):
         try:
             os.remove(DB + suffix)
         except FileNotFoundError:
             pass
+    shutil.copy2(path, DB)
     restored = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
     try:
         result = restored.execute("PRAGMA integrity_check").fetchone()
         if not result or result[0] != "ok":
             fail(f"Восстановленная SQLite не прошла integrity_check: {result!r}")
-        load_template(restored)
+        table = restored.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='inbounds'").fetchone()
+        if not table:
+            fail("Восстановленная SQLite не содержит таблицу inbounds")
     finally:
         restored.close()
     print("RESTORED")
@@ -579,6 +646,7 @@ if __name__ == "__main__":
         fail("Usage: ensure-inbound | check-inbound | list | apply TAG | remove | verify TAG | check-template [TAG] | check-runtime | restore BACKUP")
     cmd = sys.argv[1]
     if cmd == "ensure-inbound": command_ensure_inbound()
+    elif cmd == "sanitize-template": command_sanitize_template()
     elif cmd == "check-inbound": validate_inbound(); print("OK")
     elif cmd == "list": command_list()
     elif cmd == "apply" and len(sys.argv) == 3: command_apply(sys.argv[2])
@@ -598,6 +666,7 @@ write_xray_routing_script() {
     cat > /usr/local/sbin/wdtt-xray-routing <<EOF2
 #!/usr/bin/env bash
 set -Eeuo pipefail
+trap 'rc=\$?; echo "ERROR line \$LINENO: \$BASH_COMMAND (rc=\$rc)" >&2; exit "\$rc"' ERR
 IF_A="$if_a"
 IF_B="$if_b"
 PORT="$XRAY_PORT"
@@ -651,7 +720,11 @@ for IFACE in "\$IF_A" "\$IF_B"; do
 
 # Do not overwrite another application's routes or policy rule.
 ROUTES="\$(ip -4 route show table "\$TABLE" 2>/dev/null | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//' || true)"
-if [[ -n "\$ROUTES" && "\$ROUTES" != "local default dev lo scope host" ]]; then
+if [[ -n "\$ROUTES" ]] && ! awk '
+    NF >= 5 && \$1 == "local" && \$2 == "default" && \$3 == "dev" && \$4 == "lo" { ok++; next }
+    { bad++ }
+    END { exit !(ok == 1 && bad == 0) }
+' <<< "\$ROUTES"; then
     echo "Routing table \$TABLE is already used by another configuration:" >&2
     echo "\$ROUTES" >&2
     exit 1
@@ -832,6 +905,14 @@ setup_entry_xray() {
     if ! inbound_backup_path="$(python3 "$XRAY_HELPER" ensure-inbound)"; then
         systemctl start "$XRAY_SERVICE" || true
         die "Не удалось создать/проверить inbound в SQLite 3x-ui. Существующие подключения не изменены."
+    fi
+    # Repair an old template that already contains the DB-managed qWDTT inbound
+    # before starting Xray; otherwise the duplicate prevents Xray from starting
+    # and the later runtime validation cannot be reached.
+    if ! python3 "$XRAY_HELPER" sanitize-template; then
+        [[ -n "$inbound_backup_path" && "$inbound_backup_path" != UNCHANGED ]] && python3 "$XRAY_HELPER" restore "$inbound_backup_path" || true
+        systemctl start "$XRAY_SERVICE" || true
+        die "Не удалось удалить дублирующий inbound из xrayTemplateConfig."
     fi
     if ! systemctl start "$XRAY_SERVICE"; then
         systemctl stop "$XRAY_SERVICE" 2>/dev/null || true
